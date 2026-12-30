@@ -1,0 +1,8 @@
+{
+  "nome": "Caixa da sala",
+  "porta": 3000,
+  "url": "http://homeassistant.local:8123",
+  "entidade": "media_player.minha_caixa",
+  "provedor": "ytmusic_free",
+  "conectar": ""
+}

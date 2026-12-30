@@ -1,0 +1,16 @@
+[Unit]
+Description=YouTube no Music Assistant (recebe do celular e toca na caixa)
+After=network-online.target
+Wants=network-online.target
+[Service]
+DynamicUser=yes
+StateDirectory=ytcast
+WorkingDirectory=/var/lib/ytcast
+LoadCredential=ha_token:/etc/ytcast/ha_token
+ExecStart=/usr/bin/node /opt/ytcast/index.mjs
+Restart=always
+RestartSec=10
+MemoryMax=300M
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,298 @@
+From 0a067817646d8c30cc11a47d92dd1270c4f5b394 Mon Sep 17 00:00:00 2001
+From: deaksa
+Date: Sun, 13 Dec 2026 18:01:45 +0100
+Subject: [PATCH 1/2] Generate the screen Id with a secret and send it with
+ lounge requests
+
+Since December 2026, YouTube Music (Android app and music.youtube.com)
+connects to a receiver but ignores its playback state unless the screen
+Id was generated with a secret, as YouTube's own TV client does:
+
+- generate_screen_id?enable_screen_id_secret_generation=true returns
+  JSON with screenId and screenIdSecret;
+- screenIdSecret and enforce_screen_id_secret_validation=true are sent
+  with every bind request and with get_pairing_code.
+
+The secret is stored with the screen Id in the MDX context. A stored
+screen Id without a secret is not reused, so a fresh one is generated.
+---
+ src/lib/app/BindParams.ts                |  8 +++-
+ src/lib/app/PairingCodeRequestService.ts |  7 ++-
+ src/lib/app/Session.ts                   | 59 +++++++++++++++++++-----
+ 3 files changed, 61 insertions(+), 13 deletions(-)
+
+diff --git a/src/lib/app/BindParams.ts b/src/lib/app/BindParams.ts
+index d70b956..298052c 100644
+--- a/src/lib/app/BindParams.ts
++++ b/src/lib/app/BindParams.ts
+@@ -70,6 +70,8 @@ export default class BindParams {
+   cst: string;
+   mdxVersion: number;
+   loungeIdToken?: string;
++  /** Secret issued with the screen Id; sent with every request if set. */
++  screenIdSecret?: string;
+   VER: number;
+   v: number;
+   deviceInfo: DeviceInfo;
+@@ -189,7 +191,11 @@ export default class BindParams {
+       VER: this.VER,
+       v: this.v,
+       zx: this.#generateZX(),
+-      t: this.t
++      t: this.t,
++      ...(this.screenIdSecret ? {
++        screenIdSecret: this.screenIdSecret,
++        enforce_screen_id_secret_validation: 'true'
++      } : {})
+     };
+ 
+     let params;
+diff --git a/src/lib/app/PairingCodeRequestService.ts b/src/lib/app/PairingCodeRequestService.ts
+index 23cf20f..9e112ab 100644
+--- a/src/lib/app/PairingCodeRequestService.ts
++++ b/src/lib/app/PairingCodeRequestService.ts
+@@ -100,7 +100,12 @@ export default class PairingCodeRequestService extends EventEmitter {
+       'lounge_token': this.#bindParams.loungeIdToken,
+       'screen_id': this.#screen.id,
+       'screen_name': this.#screen.name,
+-      'device_id': this.#bindParams.id
++      'device_id': this.#bindParams.id,
++      ...(this.#screen.secret ? {
++        screenIdSecret: this.#screen.secret,
++        screenId: this.#screen.id,
++        enforce_screen_id_secret_validation: 'true'
++      } : {})
+     });
+ 
+     const url = URLS.GET_PAIRING_CODE;
+diff --git a/src/lib/app/Session.ts b/src/lib/app/Session.ts
+index 7d292c7..4f67c52 100644
+--- a/src/lib/app/Session.ts
++++ b/src/lib/app/Session.ts
+@@ -34,6 +34,12 @@ export interface Screen {
+   /** Screen Id obtained from YouTube */
+   id?: string;
+ 
++  /**
++   * Secret YouTube issues with the screen Id. Sent with lounge requests; without it,
++   * YouTube Music ignores the screen's playback state (since December 2026).
++   */
++  secret?: string;
++
+   /** Screen name */
+   name: string;
+ 
+@@ -55,6 +61,7 @@ export interface SessionOptions {
+ export interface MDXContext {
+   deviceId?: string;
+   screenId?: string;
++  screenIdSecret?: string;
+ }
+ 
+ type SessionStatus = ValueOf<typeof STATUSES> | 'refreshing';
+@@ -150,8 +157,10 @@ export default class Session extends EventEmitter {
+       if (storedMdxContext) {
+         this.#bindParams.updateWithMdxContext(storedMdxContext);
+       }
+-      if (storedMdxContext?.screenId) {
+-        this.#screen.id = storedMdxContext.screenId;
++      // A screen Id stored without a secret (by an earlier version) is not used:
++      // a fresh one, with a secret, is generated instead.
++      if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret) {
++        this.#setScreenId(storedMdxContext.screenId, storedMdxContext.screenIdSecret);
+         isScreenIdFromDataStore = true;
+       }
+     }
+@@ -166,7 +175,8 @@ export default class Session extends EventEmitter {
+     try {
+       this.#ofs = 0;
+       if (!this.#screen.id) {
+-        this.#screen.id = await this.#generateScreenId();
++        const { screenId, screenIdSecret } = await this.#generateScreenId();
++        this.#setScreenId(screenId, screenIdSecret);
+       }
+ 
+       let loungeToken;
+@@ -181,7 +191,8 @@ export default class Session extends EventEmitter {
+         // We generate a fresh screenId and try refetching lounge token.
+         this.#logger.error(`[yt-cast-receiver] (${this.#client.name}) Failed to obtain lounge token with screen Id from stored MDX context (${this.#screen.id}):`,
+           error, 'Going to generate fresh screen Id and try again...');
+-        this.#screen.id = await this.#generateScreenId();
++        const { screenId, screenIdSecret } = await this.#generateScreenId();
++        this.#setScreenId(screenId, screenIdSecret);
+         loungeToken = await this.#getLoungeToken();
+       }
+ 
+@@ -395,8 +406,23 @@ export default class Session extends EventEmitter {
+     }
+   }
+ 
+-  async #generateScreenId(): Promise<string> {
+-    const url = URLS.GENERATE_SCREEN_ID;
++  #setScreenId(screenId: string, secret?: string) {
++    this.#screen.id = screenId;
++    this.#screen.secret = secret;
++    this.#bindParams.screenIdSecret = secret;
++  }
++
++  #screenIdSecretParams(): Record<string, string> {
++    return this.#screen.secret ? {
++      screenIdSecret: this.#screen.secret,
++      enforce_screen_id_secret_validation: 'true'
++    } : {};
++  }
++
++  async #generateScreenId(): Promise<{ screenId: string; screenIdSecret?: string; }> {
++    // With `enable_screen_id_secret_generation`, YouTube returns JSON with
++    // `screenId` and `screenIdSecret` (as requested by YouTube's own TV client).
++    const url = `${URLS.GENERATE_SCREEN_ID}?enable_screen_id_secret_generation=true`;
+ 
+     let response;
+     try {
+@@ -406,9 +432,18 @@ export default class Session extends EventEmitter {
+       throw new ConnectionError(`(${this.#client.name}) Connection error in generating screen Id`, url, error);
+     }
+     try {
+-      const screenId = await response.text();
+-      this.#logger.debug(`[yt-cast-receiver] (${this.#client.name}) Obtained screen ID: ${screenId}`);
+-      return screenId;
++      const text = (await response.text()).trim();
++      if (!text.startsWith('{')) {
++        // Plain screen Id, without secret
++        this.#logger.debug(`[yt-cast-receiver] (${this.#client.name}) Obtained screen ID (without secret): ${text}`);
++        return { screenId: text };
++      }
++      const { screenId, screenIdSecret } = JSON.parse(text);
++      if (!screenId) {
++        throw Error(`Unexpected response: ${text}`);
++      }
++      this.#logger.debug(`[yt-cast-receiver] (${this.#client.name}) Obtained screen ID: ${screenId}${screenIdSecret ? ' (with secret)' : ''}`);
++      return { screenId, screenIdSecret };
+     }
+     catch (error) {
+       throw new DataError(`(${this.#client.name}) Screen Id data error`, error);
+@@ -480,7 +515,8 @@ export default class Session extends EventEmitter {
+       'pairing_code': code,
+       'screen_id': this.#screen.id,
+       'screen_name': this.#screen.name,
+-      'device_id': this.#bindParams.id
++      'device_id': this.#bindParams.id,
++      ...this.#screenIdSecretParams()
+     });
+ 
+     const url = URLS.REGISTER_PAIRING_CODE;
+@@ -638,7 +674,8 @@ export default class Session extends EventEmitter {
+   get #mdxContext(): MDXContext {
+     return {
+       deviceId: this.#bindParams.id,
+-      screenId: this.#screen.id
++      screenId: this.#screen.id,
++      screenIdSecret: this.#screen.secret
+     };
+   }
+ 
+
+From 4a9e30d2fb781bf519b692faa7a0549d57153661 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 10:41:05 +0000
+Subject: [PATCH 2/2] Don't reuse a stored screen Id whose secret is over a
+ week old
+
+YouTube stops honoring a screen Id secret after a while: a stored secret
+14 days old had YouTube Music ignore the receiver's state again, without
+any error, and a fresh screen Id fixed it. The secret is a protobuf that
+carries its creation time, so a stored one older than 7 days is now
+replaced with a fresh screen Id when the session starts.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01249XfWEPsz4hzbc6MemGLG
+---
+ src/lib/app/Session.ts | 68 ++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 3 deletions(-)
+
+diff --git a/src/lib/app/Session.ts b/src/lib/app/Session.ts
+index 4f67c52..95568c5 100644
+--- a/src/lib/app/Session.ts
++++ b/src/lib/app/Session.ts
+@@ -12,6 +12,63 @@ import { type ValueOf } from '../utils/Type.js';
+ import type Client from './Client.js';
+ import type DataStore from '../utils/DataStore.js';
+ 
++/**
++ * YouTube stops honoring a screen Id secret after a while: in December 2026 a stored
++ * secret 14 days old had YouTube Music ignore the receiver's state again (the first video
++ * plays, the app then shows 0:00 and a play button), without any error. A stored screen Id
++ * whose secret is older than this is not reused; a fresh one is generated instead.
++ */
++const SCREEN_ID_SECRET_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
++
++/**
++ * The time (ms) a screen Id secret was created, or `null` if it can't be read. The secret is
++ * a base64-encoded protobuf message whose field 2 is a timestamp ({ 1: seconds, 2: nanos }).
++ */
++function getScreenIdSecretCreationTime(secret: string): number | null {
++  function* fields(buf: Buffer): Generator<[number, number | Buffer]> {
++    let i = 0;
++    const varint = (): number => {
++      let v = 0;
++      for (let m = 1; ; m *= 128) {
++        if (i >= buf.length) {
++          throw Error('Truncated varint');
++        }
++        const b = buf[i++];
++        v += (b & 127) * m;
++        if (b < 128) {
++          return v;
++        }
++      }
++    };
++    while (i < buf.length) {
++      const key = varint();
++      const field = Math.floor(key / 8);
++      switch (key % 8) {
++        case 0: yield [ field, varint() ]; break;
++        case 1: i += 8; break;
++        case 2: { const len = varint(); yield [ field, buf.subarray(i, i + len) ]; i += len; break; }
++        case 5: i += 4; break;
++        default: throw Error('Unknown wire type');
++      }
++    }
++  }
++  try {
++    for (const [ field, value ] of fields(Buffer.from(secret, 'base64'))) {
++      if (field === 2 && Buffer.isBuffer(value)) {
++        for (const [ f, seconds ] of fields(value)) {
++          if (f === 1 && typeof seconds === 'number' && seconds > 0) {
++            return seconds * 1000;
++          }
++        }
++      }
++    }
++  }
++  catch (_error) {
++    // Unknown format
++  }
++  return null;
++}
++
+ /**
+  * @internal
+  *
+@@ -157,9 +214,14 @@ export default class Session extends EventEmitter {
+       if (storedMdxContext) {
+         this.#bindParams.updateWithMdxContext(storedMdxContext);
+       }
+-      // A screen Id stored without a secret (by an earlier version) is not used:
+-      // a fresh one, with a secret, is generated instead.
+-      if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret) {
++      // A screen Id stored without a secret (by an earlier version), or with a secret
++      // YouTube may no longer honor, is not used: a fresh one is generated instead.
++      const secretCreated = storedMdxContext?.screenIdSecret ? getScreenIdSecretCreationTime(storedMdxContext.screenIdSecret) : null;
++      const isSecretExpired = secretCreated !== null && Date.now() - secretCreated >= SCREEN_ID_SECRET_MAX_AGE_MS;
++      if (isSecretExpired) {
++        this.#logger.debug(`[yt-cast-receiver] (${this.#client.name}) Stored screen ID secret was created ${new Date(secretCreated).toISOString()} - generating a new screen ID.`);
++      }
++      if (storedMdxContext?.screenId && storedMdxContext.screenIdSecret && !isSecretExpired) {
+         this.#setScreenId(storedMdxContext.screenId, storedMdxContext.screenIdSecret);
+         isScreenIdFromDataStore = true;
+       }

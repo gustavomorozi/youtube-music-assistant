@@ -1,0 +1,6 @@
+config.json
+ha_token
+*.token
+.env
+node_modules/
+.node-persist/
